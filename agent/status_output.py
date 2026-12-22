@@ -17,6 +17,20 @@ from agent.session_activity import ActivityProvenance
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
 
+# Chats whose turn reaches only the owner. Missing/"" keeps the pre-existing behavior.
+_PRIVATE_CHAT_TYPES = frozenset({"dm", "private", "direct", ""})
+
+
+def _is_private_chat(agent) -> bool:
+    """Whether *agent*'s turn belongs to a private chat: a shared session (a Slack group DM keys
+    ``dm`` but sets ``shared_session``) or a group/channel/thread/guild/webhook chat is never private,
+    so kept notices must not be claimed or emitted there."""
+    if getattr(agent, "_shared_session", False):
+        return False
+    chat_type = getattr(agent, "_chat_type", None)
+    kind = str(getattr(chat_type, "value", chat_type) or "").strip().lower()
+    return kind in _PRIVATE_CHAT_TYPES
+
 
 def deliver_kept_startup_notices(agent) -> None:
     """Hand *agent*'s turn the notices a migration kept for the home (a gateway start, a CLI resolution, an
@@ -25,7 +39,7 @@ def deliver_kept_startup_notices(agent) -> None:
     home for the next such turn: claiming them there would drop them."""
     from agent.agent_init_plugin_deps import warn_dependency_blocked_plugins
     from agent.side_question_lease import is_unattended_turn
-    watched = not (getattr(agent, "suppress_status_output", False) or is_unattended_turn(agent)) and (
+    watched = not (getattr(agent, "suppress_status_output", False) or is_unattended_turn(agent)) and _is_private_chat(agent) and (
         (getattr(agent, "platform", None) or "cli") == "cli" or bool(getattr(agent, "notice_callback", None)))
     # Decided here, not at init: a gateway hygiene agent gets its platform and a background-review fork
     # its _persist_disabled after construction, so at init they look like the user's chat agent.

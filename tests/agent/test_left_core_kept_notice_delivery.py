@@ -69,3 +69,64 @@ def test_a_cli_turn_prints_what_another_process_kept(home):
     agent = _start_and_run_a_turn(Agent("cli"))
     assert agent.printed == [KEPT]
     assert lcm_notices._claim_notices(home) == []
+
+
+def _deliver_kept(monkeypatch, platform, **attrs):
+    from agent.status_output import deliver_kept_startup_notices
+
+    monkeypatch.setattr("agent.agent_init_plugin_deps.warn_dependency_blocked_plugins", lambda say=None: None)
+    monkeypatch.setattr("agent.agent_init_compression_notice.offer_codex_native_compaction", lambda agent: None)
+    agent = Agent(platform, **attrs)
+    deliver_kept_startup_notices(agent)
+    return agent
+
+
+@pytest.mark.parametrize("chat_type", ["group", "forum", "channel", "thread", "guild", "webhook"])
+def test_a_shared_chat_turn_leaves_kept_notices_for_a_later_private_turn(home, monkeypatch, chat_type):
+    seen = []
+    _deliver_kept(monkeypatch, "telegram", _chat_type=chat_type, _shared_session=False,
+                  notice_callback=seen.append)
+    assert seen == []
+    later = []
+    _deliver_kept(monkeypatch, "telegram", _chat_type="dm", _shared_session=False,
+                  notice_callback=later.append)
+    assert [notice.text for notice in later] == [KEPT]
+    assert lcm_notices._claim_notices(home) == []
+
+
+def test_a_shared_session_dm_is_not_watched_and_leaves_kept_notices(home, monkeypatch):
+    seen = []
+    _deliver_kept(monkeypatch, "slack", _chat_type="dm", _shared_session=True,
+                  notice_callback=seen.append)
+    assert seen == []
+    later = []
+    _deliver_kept(monkeypatch, "slack", _chat_type="dm", _shared_session=False,
+                  notice_callback=later.append)
+    assert [notice.text for notice in later] == [KEPT]
+
+
+def test_a_private_dm_turn_claims_and_emits_kept_notices_once(home, monkeypatch):
+    seen = []
+    _deliver_kept(monkeypatch, "telegram", _chat_type="dm", _shared_session=False,
+                  notice_callback=seen.append)
+    _deliver_kept(monkeypatch, "telegram", _chat_type="dm", _shared_session=False,
+                  notice_callback=seen.append)
+    assert [notice.text for notice in seen] == [KEPT]
+    assert lcm_notices._claim_notices(home) == []
+
+
+def test_a_cli_turn_still_claims_and_prints_kept_notices(home, monkeypatch):
+    agent = _deliver_kept(monkeypatch, "cli")
+    assert agent.printed == [KEPT]
+    assert lcm_notices._claim_notices(home) == []
+
+
+def test_agent_constructor_stores_gateway_shared_session_identity(tmp_path, monkeypatch):
+    from run_agent import AIAgent
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    agent = AIAgent(model="probe-model", api_key="probe", base_url="http://127.0.0.1:9/v1", provider="custom",
+                    quiet_mode=True, platform="slack", chat_type="dm", shared_session=True,
+                    skip_context_files=True, skip_memory=True)
+    assert agent._chat_type == "dm"
+    assert agent._shared_session is True
