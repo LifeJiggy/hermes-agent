@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events'
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { openCommand, openExternalUrl, parseSafeUrl } from './openExternalUrl.js'
+import { isUnsafeWindowsLaunchArgument, openCommand, openExternalUrl, parseSafeUrl } from './openExternalUrl.js'
 
 type SpawnLike = typeof SpawnFn
 
@@ -46,13 +46,14 @@ describe('openCommand', () => {
     expect(openCommand('darwin')).toEqual({ command: 'open', args: [] })
   })
 
-  it('routes through explorer.exe on win32 — not cmd.exe — so URLs with & | ^ < > stay safe', () => {
-    // win32 must not route through cmd.exe — see comment in openCommand.
-    // Test pins the contract that we use explorer.exe (non-shell) so URLs
-    // with `&`/`|`/`^`/`<`/`>` aren't reparsed by cmd's tokenizer.
+  it('routes through rundll32.exe on win32 — not cmd.exe or explorer.exe — so URLs with & | ^ < > stay safe', () => {
+    // win32 must not route through cmd.exe (cmd reparses `&`/`|`/`^`/`<`/`>`)
+    // and `explorer.exe <url>` opens Documents instead of the browser on
+    // Windows 11. Test pins rundll32.exe (non-shell) + the FileProtocolHandler
+    // ordinal, with the URL arriving as the next argv element.
     const cmd = openCommand('win32')
-    expect(cmd?.command).toBe('explorer.exe')
-    expect(cmd?.args).toEqual([])
+    expect(cmd?.command).toBe('rundll32.exe')
+    expect(cmd?.args).toEqual(['url.dll,FileProtocolHandler'])
   })
 
   it('falls back to xdg-open on linux/bsd', () => {
@@ -70,6 +71,21 @@ describe('openCommand', () => {
     expect(openCommand('cygwin')).toBeNull()
     expect(openCommand('haiku')).toBeNull()
     expect(openCommand('')).toBeNull()
+  })
+})
+
+describe('isUnsafeWindowsLaunchArgument', () => {
+  it('rejects quotes, whitespace, and control characters', () => {
+    expect(isUnsafeWindowsLaunchArgument('https://example.com/"quoted"')).toBe(true)
+    expect(isUnsafeWindowsLaunchArgument('https://example.com/has space')).toBe(true)
+    expect(isUnsafeWindowsLaunchArgument('https://example.com/line\nbreak')).toBe(true)
+    expect(isUnsafeWindowsLaunchArgument('https://example.com/nul\x00byte')).toBe(true)
+    expect(isUnsafeWindowsLaunchArgument('https://example.com/del\x7fchar')).toBe(true)
+  })
+
+  it('allows shell metacharacters that rundll32 does not interpret', () => {
+    expect(isUnsafeWindowsLaunchArgument('https://example.com/?a=1&b=2|c^d')).toBe(false)
+    expect(isUnsafeWindowsLaunchArgument('https://example.com/%22quoted%22')).toBe(false)
   })
 })
 
@@ -150,23 +166,23 @@ describe('openExternalUrl', () => {
     expect(calls[0]!.args[calls[0]!.args.length - 1]).toBe(hostile)
   })
 
-  it('on win32, a URL with & | ^ < > is forwarded as a single argv element via explorer.exe', () => {
+  it('on win32, a URL with & | ^ < > is forwarded as a single argv element via rundll32.exe', () => {
     const { spawn, calls } = mockSpawn()
 
     // Plain http URL with & in query (very common, e.g. analytics params)
     // plus other cmd metacharacters that would split or reinterpret the
     // command if win32 routed through cmd.exe /c start. Note that the URL
-    // parser percent-encodes `<` and `>` (which is fine — encoded forms
-    // can't be reinterpreted by any shell), but `&`, `|`, `^` survive
-    // and would tokenize cmd.exe if we ever regressed back to it.
+    // parser percent-encodes `<` and `>`, but `&`, `|`, `^` survive and would
+    // tokenize cmd.exe if we ever regressed back to it.
     const meta = 'https://example.com/q?a=1&b=2|c^d<e>f'
 
     expect(openExternalUrl(meta, { spawn, platform: () => 'win32' })).toBe(true)
     expect(calls).toHaveLength(1)
-    expect(calls[0]!.command).toBe('explorer.exe')
+    expect(calls[0]!.command).toBe('rundll32.exe')
+    expect(calls[0]!.args[0]).toBe('url.dll,FileProtocolHandler')
     // The URL must arrive as exactly one argv element — not split on &/|/^/etc.
-    const forwarded = calls[0]!.args[0]!
-    expect(calls[0]!.args).toHaveLength(1)
+    const forwarded = calls[0]!.args[1]!
+    expect(calls[0]!.args).toHaveLength(2)
     expect(forwarded).toContain('a=1&b=2')
     expect(forwarded).toContain('|c^d')
   })
@@ -176,7 +192,16 @@ describe('openExternalUrl', () => {
     const url = 'https://example.com/search?q=foo&page=2&utm_source=hermes'
 
     openExternalUrl(url, { spawn, platform: () => 'win32' })
-    expect(calls[0]!.args).toEqual([url])
+    expect(calls[0]!.args).toEqual(['url.dll,FileProtocolHandler', url])
+  })
+
+  it('on win32, unsafe launch arguments are rejected before spawning', () => {
+    const { spawn, calls } = mockSpawn()
+
+    expect(openExternalUrl('https://example.com/"quoted"', { spawn, platform: () => 'win32' })).toBe(false)
+    expect(openExternalUrl('https://example.com/has space', { spawn, platform: () => 'win32' })).toBe(false)
+    expect(openExternalUrl('https://example.com/line\nbreak', { spawn, platform: () => 'win32' })).toBe(false)
+    expect(calls).toHaveLength(0)
   })
 
   it('returns false on synchronous spawn failure', () => {
@@ -188,7 +213,7 @@ describe('openExternalUrl', () => {
   })
 
   it('does not crash the host when the spawned process emits an async error', () => {
-    // Real-world case: `xdg-open` / `explorer.exe` missing on PATH. spawn()
+    // Real-world case: `xdg-open` / `rundll32.exe` missing on PATH. spawn()
     // returns a ChildProcess synchronously, then emits 'error' once the
     // exec actually fails. Without a registered 'error' listener, Node
     // re-throws the event as an uncaught exception → TUI dies. We attach
